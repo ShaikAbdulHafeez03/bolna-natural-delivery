@@ -1,0 +1,24 @@
+One interrupted turn: the caller cuts in during the agent's pause.
+
+From the pipeline test (tests/test_natural_delivery_pipeline.py::test_barge_in_during_the_pause_keeps_only_what_was_heard,
+real generation loop, ElevenLabs sender/receiver, web output/input handlers and sync_history; the LLM and sockets stubbed):
+
+  LLM wrote:        [soft] I'm really sorry to hear that. [pause] There's no pressure to sort it out today.
+  voice was sent:   "I'm really sorry to hear that. "   then   "There's no pressure to sort it out today. "
+                    (two flushes, soft voice settings on the first; bolna plays 0.7 s of silence between them)
+  caller heard:     I'm really sorry to hear that.
+  history kept:     I'm really sorry to hear that.
+  transcript:
+    user: I lost my job last month. I can't pay this week.
+    assistant: I'm really sorry to hear that.
+
+From a live simulated web call (demo/logs/loan_bargein.log, demo/audio/loan_bargein.wav; real Gemini + ElevenLabs),
+caller cuts in 0.3 s into the pause:
+
+  LLM wrote:        [soft] I am so sorry to hear that. [pause] Take all the time you need, and we can discuss options whenever you're ready.
+  voice was sent:   (not logged live; per the sender's rule, as in the test above) "I am so sorry to hear that. " then
+                    "Take all the time you need, and we can discuss options whenever you're ready. ", 0.7 s of silence between
+  caller heard:     I am so sorry to hear that.          (sync_history: response_heard len=27)
+  history kept:     I am so sorry to hear that.
+  transcript:       assistant: I am so sorry to hear that.
+                    user: Can I pay half of it now?

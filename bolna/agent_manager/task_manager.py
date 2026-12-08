@@ -114,6 +114,7 @@ from bolna.enums import (
 )
 from bolna.exceptions import BolnaComponentError, LLMError, SynthesizerError, TranscriberError
 from bolna.prompts import *
+from bolna.helpers.delivery_tags import DeliveryTagParser
 from bolna.helpers.language_detector import LanguageDetector
 from bolna.helpers.jev_language_switcher import DRIFT_MIN_SECONDS, SUBSTANTIVE_MIN, build_language_switcher
 from bolna.helpers.chat_language import (
@@ -953,6 +954,10 @@ class TaskManager(BaseManager):
 
                 self.use_fillers = (
                     self.conversation_config.get("use_fillers", False) and not self.turn_based_conversation
+                )
+                # Spoken replies only: a text chat has no voice to shape.
+                self.natural_delivery = (
+                    bool(self.conversation_config.get("natural_delivery", False)) and not self.turn_based_conversation
                 )
                 self.use_llm_to_determine_hangup = self.conversation_config.get("hangup_after_LLMCall", False)
                 self.check_for_completion_prompt = None
@@ -2762,6 +2767,7 @@ class TaskManager(BaseManager):
         notes = "### Note:\n"
         if self._is_conversation_task() and self.use_fillers:
             notes += f"1.{FILLER_PROMPT}\n"
+        notes += self._delivery_note()
         return f"{enriched_prompt}\n{notes}\n{DATE_PROMPT.format(today, current_time, current_timezone)}"
 
     async def load_prompt(self, assistant_name, task_id, local, **kwargs):
@@ -2831,6 +2837,7 @@ class TaskManager(BaseManager):
             if self._is_conversation_task() and self.use_fillers:
                 notes = "### Note:\n"
                 notes += f"1.{FILLER_PROMPT}\n"
+            notes += self._delivery_note()
 
             final_prompt = f"\n## Agent Prompt:\n\n{enriched_prompt}\n{notes}\n\n## Transcript:\n"
             self.prompts["system_prompt"] = final_prompt
@@ -2860,6 +2867,7 @@ class TaskManager(BaseManager):
                 if self._is_conversation_task() and self.use_fillers:
                     notes = "### Note:\n"
                     notes += f"1.{FILLER_PROMPT}\n"
+                notes += self._delivery_note()
                 self.multilingual_prompts[lang_code] = f"\n## Agent Prompt:\n\n{enriched}\n{notes}\n\n## Transcript:\n"
             logger.info(f"Loaded multilingual prompts for languages: {list(self.multilingual_prompts.keys())}")
 
@@ -2903,6 +2911,23 @@ class TaskManager(BaseManager):
             elif task_type == "summarization":
                 return {"system_prompt": SUMMARIZATION_PROMPT}
         return prompt
+
+    def _delivery_note(self):
+        """The prompt's delivery instructions, when natural delivery is on."""
+        if getattr(self, "natural_delivery", False) and self._is_conversation_task():
+            return f"\n{DELIVERY_PROMPT}\n"
+        return ""
+
+    def _new_delivery_parser(self):
+        """A parser for one spoken reply, or None when natural delivery is off.
+
+        [pause] becomes the serving synthesizer's own pause markup; one without any drops it.
+        """
+        if not getattr(self, "natural_delivery", False):
+            return None
+        synthesizer = self.tools.get("synthesizer")
+        pause_markup = synthesizer.pause_markup() if synthesizer is not None else ""
+        return DeliveryTagParser(pause_markup=pause_markup)
 
     def __process_stop_words(self, text_chunk, meta_info):
         # THis is to remove stop words. Really helpful in smaller 7B models
@@ -4879,6 +4904,10 @@ class TaskManager(BaseManager):
         self.tools["input"].reset_response_heard_by_user()
 
         llm_response, function_tool, function_tool_message = "", "", ""
+        # Delivery tags come out of the reply here, before anything keeps or speaks it. One parser per reply.
+        delivery_parser = self._new_delivery_parser() if not should_bypass_synth else None
+        delivery_raw_reply = ""
+        meta_info.pop("delivery_tone", None)
         actual_input_tokens, actual_output_tokens, actual_reasoning_tokens, actual_cached_tokens = (
             None,
             None,
@@ -5197,6 +5226,17 @@ class TaskManager(BaseManager):
                     else:
                         self.llm_latencies.turn_latencies.append(latency_dict)
 
+                voiced = data
+                if delivery_parser is not None and isinstance(data, str):
+                    delivery_raw_reply += " " + data
+                    piece = delivery_parser.feed(data, end_of_stream=end_of_llm_stream)
+                    # data keeps the words only, so no tag reaches history, logs or the transcript;
+                    # voiced carries the synthesizer's pause markup.
+                    data, voiced = piece.spoken, piece.voiced
+                    if delivery_parser.tone:
+                        # Set before the reply's first words are pushed: the voice is chosen when its context opens.
+                        meta_info["delivery_tone"] = delivery_parser.tone
+
                 llm_response += " " + data
 
                 logger.info(f"Got a response from LLM {llm_response}")
@@ -5204,7 +5244,7 @@ class TaskManager(BaseManager):
                     meta_info["end_of_llm_stream"] = True
 
                 if self.stream:
-                    text_chunk = self.__process_stop_words(data, meta_info)
+                    text_chunk = self.__process_stop_words(voiced, meta_info)
 
                     # A hack as during the 'await' part control passes to llm streaming function parameters
                     # So we have to make sure we've commited the filler message
@@ -5244,6 +5284,12 @@ class TaskManager(BaseManager):
         filler_message = compute_function_pre_call_message(
             meta_info.get("detected_language") or self.language, function_tool, function_tool_message
         )
+        if delivery_parser is not None:
+            # A removed tag can leave a double space where it stood.
+            llm_response = " ".join(llm_response.split())
+            logger.info(
+                f"Natural delivery: tone={delivery_parser.tone} llm_wrote={' '.join(delivery_raw_reply.split())!r}"
+            )
 
         empty_turn_detail = None
         if not llm_response.strip():

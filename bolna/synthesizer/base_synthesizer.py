@@ -58,6 +58,10 @@ class BaseSynthesizer:
     def get_engine(self):
         return self.model
 
+    def pause_markup(self):
+        """This synthesizer's inline markup for a short pause between sentences; "" when it has none."""
+        return ""
+
     def supports_websocket(self):
         return True
 

@@ -197,6 +197,17 @@ If there were any proper nouns, or number or date or time involved explicitly ma
 
 FILLER_PROMPT = "Please, do not start your response with fillers like Got it, Noted.\nAbstain from using any greetings like hey, hello at the start of your conversation"
 
+# With natural_delivery on, how a reply should sound. The tags are removed before speech and before history.
+DELIVERY_PROMPT = """Your replies are spoken aloud. Most replies need no tag: speak normally.
+Only when the moment calls for it, start the reply with one tone tag:
+- [soft] when the caller shares something hard (lost a job, illness, a death, money trouble) or you give bad news.
+  Lead with one short, sincere line of sympathy, then [pause], then what can be done. Do not press for payment.
+- [brisk] when the caller is in a hurry (driving, busy, "make it quick"). Use short sentences, no filler.
+  Once a caller has said they are in a hurry, start every later reply with [brisk] too, unless they say otherwise.
+  (Your earlier replies are shown without their tags.)
+[pause] may go between two sentences, at most once per reply, and only in a [soft] reply.
+Write tags exactly as shown, in square brackets, and never mention them."""
+
 # Sent to the LLM once, as the user turn of a chat that opens with an LLM-written message; never stored.
 CHAT_OPENING_INSTRUCTION = (
     "[The customer has just opened this chat and has not written anything yet. Write your first message to them "

@@ -153,6 +153,9 @@ class SynthesizerPool:
     def supports_websocket(self):
         return self.synthesizers[self.active_label].supports_websocket()
 
+    def pause_markup(self):
+        return self.synthesizers[self.active_label].pause_markup()
+
     def get_synthesized_characters(self):
         total = 0
         for s in (*self.retired, *self.synthesizers.values()):

@@ -31,6 +31,17 @@ ABBREVIATIONS = set("mr mrs ms dr prof sr jr st smt shri pvt ltd inc co etc vs".
 INITIALISM = re.compile(r"(?:[a-z]\.)+[a-z]")
 CLAUSE_FLUSH_CHARS = 120
 MAX_UNFLUSHED_CHARS = 250
+# Natural delivery. A [pause] reaches the synthesizer as this invisible marker. It is never sent: the sentences
+# around it go as separate flushes and bolna plays real silence between them. ElevenLabs' own <break> tag was
+# tried and dropped: in a streamed context it slowed the surrounding speech, adding 3-4 s, not 0.7 s, to a reply.
+PAUSE_MARKER = "\u2063"
+PAUSE_MS = 700
+# How far (non-space characters) the spoken text may run past a pause's place before it is too late to play it.
+PAUSE_LATE_CHARS = 3
+# A reply's tone, as voice settings relative to the agent's own. ElevenLabs takes speed in 0.7-1.2.
+TONE_SPEED = {"soft": 0.88, "brisk": 1.12}
+TONE_STABILITY_BOOST = {"soft": 0.15}  # steadier, calmer read
+SPEED_RANGE = (0.7, 1.2)
 # ElevenLabs' 1008 close reason when the account lacks the voice; every reconnect would get it again.
 MISSING_VOICE_REASON = re.compile(r"voice with voice_id \S+ does not exist")
 
@@ -129,6 +140,7 @@ class ElevenlabsBase(StreamSynthesizer):
         self.use_mulaw = kwargs.get("use_mulaw", True)
         self.temperature = temperature
         self.similarity_boost = similarity_boost
+        self.context_tone = None  # the open reply's delivery tone, if it has one
         # Only v4 takes it; left unset it stays off the wire, so ElevenLabs uses the strength saved on the voice.
         takes_clone_strength = (model or "").startswith(ELEVENLABS_CLONE_STRENGTH_MODEL_PREFIXES)
         self.clone_strength = clone_strength if takes_clone_strength else None
@@ -191,11 +203,17 @@ class ElevenlabsBase(StreamSynthesizer):
             )
         return True
 
-    def _voice_settings(self):
+    def _voice_settings(self, tone=None):
+        """The agent's voice settings; a reply's tone ([soft], [brisk]) shifts speed and stability from them."""
+        speed, stability = self.speed, self.temperature
+        if tone in TONE_SPEED and speed is not None:
+            speed = round(min(max(speed * TONE_SPEED[tone], SPEED_RANGE[0]), SPEED_RANGE[1]), 2)
+        if tone in TONE_STABILITY_BOOST and stability is not None:
+            stability = round(min(stability + TONE_STABILITY_BOOST[tone], 1.0), 2)
         return {
-            "stability": self.temperature,
+            "stability": stability,
             "similarity_boost": self.similarity_boost,
-            "speed": self.speed,
+            "speed": speed,
             "style": self.style,
         }
 
@@ -284,6 +302,69 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
         self._reported_closed_ws = None  # socket whose close was already logged
         self.pending_text = ""
         self.pending_sequence_id = None
+        # Pauses still to play: (context_id, non-space chars sent before it, those chars' last few).
+        self.pending_pauses = deque()
+        self.context_sent_chars = {}  # context_id -> non-space text sent in it so far
+
+    def pause_markup(self):
+        # Only the streaming sender knows the marker; the HTTP path would send it to ElevenLabs as text.
+        return PAUSE_MARKER if self.stream else ""
+
+    def _silence(self, ms):
+        """`ms` of silence in the wire format, ready for _process_audio_chunk like ElevenLabs' own audio."""
+        if self.wire_format == "ulaw_8000":
+            return b"\xff" * (8 * ms)  # mu-law silence
+        return b"\x00" * (2 * (self.wire_pcm_rate * ms // 1000))  # 16-bit PCM
+
+    def _due_pause(self, ctx, spoken):
+        """Whether a pause is due right after `spoken` (this context's non-space spoken text so far).
+        A pause the speech has already run past is dropped: silence inside the next sentence would sound worse."""
+        due = False
+        kept = deque()
+        for pause in self.pending_pauses:
+            pause_ctx, position, tail = pause
+            if pause_ctx == ctx and len(spoken) >= position - PAUSE_LATE_CHARS and spoken.endswith(tail):
+                due = True
+            elif pause_ctx == ctx and len(spoken) > position + PAUSE_LATE_CHARS:
+                logger.info(f"Dropping pause at char {position}: speech already at {len(spoken)}")
+            else:
+                kept.append(pause)
+        self.pending_pauses = kept
+        return due
+
+    def _drop_pauses(self, ctx=None):
+        """Forget pending pauses: all of them, or one context's."""
+        self.pending_pauses = deque(p for p in self.pending_pauses if ctx is not None and p[0] != ctx)
+        if ctx is None:
+            self.context_sent_chars.clear()
+
+    @staticmethod
+    def _pieces(units):
+        """The units with each pause marker as a piece of its own; the words around it are sent as separate flushes."""
+        for unit in units:
+            for index, words in enumerate(unit.split(PAUSE_MARKER)):
+                if index:
+                    yield PAUSE_MARKER
+                words = " ".join(words.split())
+                if words:
+                    yield words
+
+    def _count_sent(self, text):
+        sent = self.context_sent_chars.get(self.context_id, "")
+        self.context_sent_chars[self.context_id] = sent + "".join(text.split())
+
+    def _mark_pause(self):
+        """Play a pause once everything sent so far in this context has been spoken; none before the first word."""
+        sent = self.context_sent_chars.get(self.context_id, "")
+        if sent and not any(p[0] == self.context_id and p[1] == len(sent) for p in self.pending_pauses):
+            self.pending_pauses.append((self.context_id, len(sent), sent[-8:]))
+
+    def _drop_trailing_pause(self):
+        """A pause after the reply's last word would only be dead air before the caller's turn."""
+        sent = self.context_sent_chars.pop(self.context_id, "")
+        self.pending_pauses = deque(
+            p for p in self.pending_pauses if not (p[0] == self.context_id and p[1] >= len(sent))
+        )
 
     def _report_closed_socket(self, ws):
         """Log why ElevenLabs closed a socket, once per socket."""
@@ -327,6 +408,15 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
         if not self.context_id and self.should_synthesize_response(meta_info.get("sequence_id")):
             self.context_id = str(uuid.uuid4())
             self.current_turn_context_id = self.context_id
+            # The reply's tone travels with its first push; its context's first message carries the voice settings.
+            self.context_tone = meta_info.get("delivery_tone")
+        # The marker is not speech: keep it out of the text the end-of-stream match and the char counts read.
+        if text and PAUSE_MARKER in text:
+            markers = text.count(PAUSE_MARKER)
+            self.current_text = text.replace(PAUSE_MARKER, "")
+            meta_info["text"] = self.current_text
+            self.current_sequence_chars -= markers
+            self.synthesized_characters -= markers
 
     def _take_flushable(self, text, sequence_id, end_of_llm_stream):
         """Units of this turn's text to send now; the unfinished sentence stays held."""
@@ -342,6 +432,7 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
 
     async def handle_interruption(self):
         self.pending_text = ""
+        self._drop_pauses()
         try:
             # Also covers a context already closed at end_of_llm_stream but still draining frames.
             if self.current_turn_context_id:
@@ -384,17 +475,21 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
 
             await self._wait_for_ws()
 
-            for unit in units:
+            for unit in self._pieces(units):
                 if not self.should_synthesize_response(sequence_id):
                     logger.info(f"Not synthesizing (inner): sequence_id {sequence_id} not current")
                     await self.flush_synthesizer_stream()
                     return
+                if unit is PAUSE_MARKER:
+                    self._mark_pause()
+                    continue
                 try:
+                    self._count_sent(unit)
                     message = {"text": f"{unit} ", "context_id": self.context_id, "flush": True}
                     # ElevenLabs reads voice settings and dictionaries only from a context's first
                     # message; a context opened without them speaks with the voice's stored settings.
                     if self.context_id != self.opened_context_id:
-                        message["voice_settings"] = self._voice_settings()
+                        message["voice_settings"] = self._voice_settings(self.context_tone)
                         if self.pronunciation_dictionary_locators:
                             message["pronunciation_dictionary_locators"] = self.pronunciation_dictionary_locators
                         self.opened_context_id = self.context_id
@@ -411,6 +506,7 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
 
             if end_of_llm_stream:
                 self.last_text_sent = True
+                self._drop_trailing_pause()
                 try:
                     self.current_turn_socket = self.websocket
                     await self.websocket.send(json.dumps({"text": "", "context_id": self.context_id, "flush": True}))
@@ -516,10 +612,15 @@ class ElevenlabsSynthesizer(ElevenlabsBase):
                         self.eos_accum_text = ""
                     self.eos_accum_text += text_spoken
                     yield chunk, text_spoken
+                    # A [pause]: real silence, played once the words before it have been. It carries no text, so
+                    # marks and the playback estimate credit nothing to it.
+                    if self.pending_pauses and self._due_pause(ctx, "".join(self.eos_accum_text.split())):
+                        yield self._silence(PAUSE_MS), ""
 
                 emit_eos = False
                 if "isFinal" in data and data["isFinal"]:
                     logger.info(f"WS recv isFinal trace_id={self.ws_trace_id}")
+                    self._drop_pauses(ctx)
                     audio_chunk_count = 0
                     last_recv_time = None
                     emit_eos = True
